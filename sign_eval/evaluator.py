@@ -480,10 +480,7 @@ class SignEvaluator:
                         {
                             "region": "recognition",
                             "severity": "needs_attention",
-                            "message": (
-                                f"Hệ thống nhận diện thành từ {recognition_result['predicted_label']}, "
-                                f"khác từ mục tiêu {label}. Hãy thử lại từ mục tiêu."
-                            ),
+                            "message": "Không khớp yêu cầu. Vui lòng thử lại.",
                         }
                     ],
                 }

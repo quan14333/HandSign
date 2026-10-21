@@ -71,7 +71,7 @@ def result_view(payload: dict[str, Any]) -> dict[str, Any]:
         "title": STATUS_NAMES.get(payload.get("status"), "Kết quả đánh giá"),
         "score": "Chưa chấm điểm" if score is None else f"{score:.2f} / 100",
         "target": payload.get("target_label", "—"),
-        "prediction": recognition.get("predicted_label") or "Chưa nhận diện được",
+        "prediction": "Không khớp yêu cầu. Vui lòng thử lại." if recognition.get("status") == "mismatch" else recognition.get("predicted_label") or "Chưa nhận diện được",
         "rows": region_rows,
         "feedback": "\n\n".join(messages) or "Chưa có góp ý.",
         "diagnostics": "\n".join(diagnostics),

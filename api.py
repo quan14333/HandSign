@@ -1,7 +1,7 @@
 """Local HTTP adapter for the existing HandSign evaluation pipeline.
 Run: python -m uvicorn api:app --host 127.0.0.1 --port 8001
 """
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 import json
 import logging
 import os
@@ -17,13 +17,39 @@ from starlette.concurrency import run_in_threadpool
 from sign_eval.paths import CALIBRATION_PATH, SAMPLE_VIDEO_ROOT
 from recognizer import ModelSetupError
 
-app = FastAPI(title="HandSign practice")
+@asynccontextmanager
+async def lifespan(app):
+    yield
+    from sign_eval.preview import close_preview
+    await run_in_threadpool(close_preview)
+
+
+app = FastAPI(title="HandSign practice", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=os.getenv(
     "HANDSIGN_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
 ).split(","), allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
 _evaluation_lock = Lock()
 _sample_lock = Lock()
 MAX_BYTES = 25 * 1024 * 1024
+
+
+@app.post("/framing")
+async def framing(image: UploadFile = File(...)):
+    from sign_eval.preview import inspect_preview
+    try:
+        content = await image.read(512 * 1024 + 1)
+        if len(content) > 512 * 1024:
+            raise HTTPException(413, "Ảnh camera quá lớn.")
+        return await run_in_threadpool(inspect_preview, content)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    except HTTPException:
+        raise
+    except Exception as error:
+        logging.exception("Camera framing unavailable")
+        raise HTTPException(503, "Chưa kiểm tra được vị trí. Kiểm tra dịch vụ AI rồi thử lại.") from error
+    finally:
+        await image.close()
         
 
 def lesson_labels():

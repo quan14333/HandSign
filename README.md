@@ -339,3 +339,14 @@ it uses Python on PATH with the locally installed `.verification/api-deps`.
 It checks required modules first and restores PYTHONPATH when the service exits.
 This fallback uses the machine runtime tested for this checkout; fresh machines
 should still create the recommended environment with `scripts/setup.ps1`.
+
+### Browser camera positioning
+
+The practice page opens a camera preview before recording. It sends small JPEG
+frames to `POST /framing` to reuse HandSign's face-and-two-shoulder readiness
+check; these preview images are processed in memory and are not saved. Green
+means the framing check passed, orange gives positioning guidance. This is not
+a calibrated distance measurement in metres. The user explicitly starts the
+three-second countdown; loss of readiness cancels the countdown, while guidance
+remains advisory once recording starts. Restart the HandSign API after updating
+so the new `/framing` endpoint is available.
