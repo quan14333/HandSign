@@ -20,6 +20,9 @@ class FramingTests(unittest.TestCase):
     def test_face_must_be_detected_even_when_shoulders_are_visible(self):
         self.assertEqual(assess_framing(centered_pose(), False).status, "no_face")
 
+    def test_unconfirmed_face_does_not_block_capture(self):
+        self.assertTrue(assess_framing(centered_pose(), False, require_face=False).ready)
+
     def test_missing_low_confidence_and_nonfinite_shoulders_block_start(self):
         self.assertEqual(assess_framing([], True).status, "no_shoulders")
         for index in (11, 12):

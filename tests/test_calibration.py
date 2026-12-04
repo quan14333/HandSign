@@ -102,7 +102,8 @@ class PrecomputedThresholdTests(unittest.TestCase):
             self.assertEqual(feedback["right_hand"]["severity"], "needs_attention")
             self.assertEqual(feedback["right_hand"]["segment"]["start_frame"], 0)
             self.assertEqual(feedback["right_hand"]["segment"]["end_frame"], 4)
-            self.assertEqual(feedback["face"]["severity"], "ok")
+            # A face score of 70 is below the established pass score of 80.
+            self.assertEqual(feedback["face"]["severity"], "needs_attention")
 
     def test_insufficient_pairs_are_saved_as_null_and_remain_unscored(self) -> None:
         for label, expected_count in [("Sparse", 1), ("Empty", 0)]:

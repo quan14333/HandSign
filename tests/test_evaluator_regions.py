@@ -197,8 +197,7 @@ class ActiveRegionEvaluatorTests(unittest.TestCase):
             self.assertIsNone(result["form"]["score"])
             self.assertEqual(result["status"], "not_scored")
 
-            # Even zero simultaneous hand coverage must not suppress form or
-            # either hand's feedback. Invalid all-zero arrays still cannot score.
+            # A hand that is never tracked cannot receive a numeric score.
             evaluator.calibration["labels"][label]["required_regions"] = [
                 "left_hand", "right_hand", "face"
             ]
@@ -217,12 +216,17 @@ class ActiveRegionEvaluatorTests(unittest.TestCase):
                         "predicted_label": label, "confidence": 0.9, "margin": 0.5,
                     }).to_dict()
                     self.assertEqual(result["tracking"]["status"], "low_quality")
-                    self.assertIsNotNone(result["form"]["score"])
-                    self.assertEqual(set(result["form"]["region_scores"]),
-                                     {"left_hand", "right_hand", "face"})
-                    self.assertTrue(any(item.get("region") == "tracking"
-                                        and item["severity"] == "warning"
-                                        for item in result["feedback"]))
+                    if detected_frames < 2:
+                        self.assertIsNone(result["form"]["score"])
+                        self.assertEqual(result["evaluation_state"], "RECORD_AGAIN")
+                        self.assertEqual(result["form"]["decision_source"], "missing_required_hand_tracking")
+                    else:
+                        self.assertIsNotNone(result["form"]["score"])
+                        self.assertEqual(set(result["form"]["region_scores"]),
+                                         {"left_hand", "right_hand", "face"})
+                        self.assertTrue(any(item.get("region") == "tracking"
+                                            and item["severity"] == "warning"
+                                            for item in result["feedback"]))
 
             np.savez_compressed(user_path, landmarks=np.zeros_like(user), validity=validity)
             result = evaluator.evaluate(user_path, label, {

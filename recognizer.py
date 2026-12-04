@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
+from contextlib import nullcontext
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -72,6 +74,16 @@ def _repair_label_text(model: Any) -> None:
     model.config.label2id = {label: index for index, label in id2label.items()}
 
 
+def _place_model(model: Any, torch: Any) -> Any:
+    """Prefer CUDA when usable, keeping the existing CPU path available."""
+    if torch.cuda.is_available():
+        try:
+            return model.to("cuda")
+        except (RuntimeError, AssertionError) as error:
+            logging.warning("CUDA model initialization failed; using CPU: %s", error)
+    return model.to("cpu")
+
+
 @lru_cache(maxsize=1)
 def _load_model() -> tuple[Any, Any, Any]:
     """Load the model lazily so landmark-only evaluation has no torch cost."""
@@ -113,6 +125,7 @@ def _load_model() -> tuple[Any, Any, Any]:
         )
     model.load_state_dict(converted, strict=False)
     _repair_label_text(model)
+    model = _place_model(model, torch)
     model.eval()
     return processor, model, torch
 
@@ -155,7 +168,17 @@ def predict_video(video_path: str | Path, top_k: int = 5) -> dict[str, Any]:
     processor, model, torch = _load_model()
     frames = _load_video(video_path, NUM_FRAMES)
     inputs = processor(frames, return_tensors="pt")
-    with torch.no_grad():
+    # The checkpoint stays on one device for the lifetime of this process.
+    # Move only model inputs; decoding, landmarks and DTW remain on the CPU.
+    device = next(model.parameters()).device
+    inputs = {name: value.to(device) for name, value in inputs.items()}
+    # Opt-in only after device/output acceptance; CPU fallback stays FP32.
+    precision = os.environ.get("HANDSIGN_GPU_PRECISION", "fp32").lower()
+    if precision not in {"fp32", "fp16"}:
+        raise ValueError("HANDSIGN_GPU_PRECISION must be fp32 or fp16")
+    autocast = (torch.autocast("cuda", dtype=torch.float16)
+                if precision == "fp16" and device.type == "cuda" else nullcontext())
+    with torch.inference_mode(), autocast:
         probabilities = torch.softmax(model(**inputs).logits, dim=-1)[0]
     # Always inspect the runner-up, even if the caller only displays top one.
     count = min(max(top_k, 2), probabilities.numel())
