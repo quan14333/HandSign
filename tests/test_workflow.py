@@ -33,7 +33,8 @@ class EvaluationWorkflowTests(unittest.TestCase):
         events = []
         recording = object()
         payload = {"form": {"score": 80}}
-        def capture():
+        def capture(target_label):
+            self.assertEqual(target_label, "B\u1ebf m\u1ea1c")
             events.append("capture_finished")
             return recording
         def save(value):
@@ -49,6 +50,7 @@ class EvaluationWorkflowTests(unittest.TestCase):
         with patch("sys.argv", ["record.py", "--target-label", "Bế mạc"]), \
                 patch("sign_eval.evaluator.SignEvaluator") as evaluator, \
                 patch.object(record, "record_sequence", side_effect=capture), \
+                patch.object(desktop, "show_notice", side_effect=AssertionError("Unexpected notice")), \
                 patch.object(desktop, "show_sample_window", return_value=True), \
                 patch.object(record, "save_recording", side_effect=save), \
                 patch.object(desktop, "show_evaluation_window", side_effect=process), \

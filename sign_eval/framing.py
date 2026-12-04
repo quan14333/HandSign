@@ -25,14 +25,14 @@ class FramingResult:
         return self.status == "ready"
 
 
-def assess_framing(landmarks: Sequence[Any], face_detected: bool) -> FramingResult:
+def assess_framing(landmarks: Sequence[Any], face_detected: bool, *, require_face: bool = True) -> FramingResult:
     """Require a detected face and two visible, in-frame Pose shoulder points.
 
     Messages use ASCII Vietnamese because OpenCV's built-in font does not
     render Vietnamese diacritics. No inferred metric distance is displayed.
     """
 
-    if not face_detected:
+    if require_face and not face_detected:
         return FramingResult("no_face", "Chua thay ro mat - huong mat ve camera")
     if len(landmarks) <= max(SHOULDER_INDICES):
         return FramingResult("no_shoulders", "Chua thay du hai vai - chinh lai goc camera")
@@ -46,7 +46,7 @@ def assess_framing(landmarks: Sequence[Any], face_detected: bool) -> FramingResu
         return FramingResult("not_visible", "Chua thay ro ca hai vai - chinh lai goc camera")
     if np.any(points[:, :2] < 0) or np.any(points[:, :2] > 1):
         return FramingResult("out_of_frame", "Hay dua ca hai vai vao trong hinh")
-    return FramingResult("ready", "Da thay mat va hai vai - goc camera phu hop")
+    return FramingResult("ready", "Da thay mat va hai vai - goc camera phu hop" if require_face else "Da thay hai vai - goc camera phu hop")
 
 
 @dataclass

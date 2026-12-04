@@ -9,6 +9,17 @@ class PracticeApiTests(unittest.TestCase):
         self.client = TestClient(api.app)
         self.label = api.lesson_labels()[0]
 
+    def test_startup_warms_recognizer_once(self):
+        with patch('recognizer._load_model') as load:
+            with TestClient(api.app) as client:
+                self.assertEqual(client.get('/lessons').status_code, 200)
+            load.assert_called_once_with()
+
+    def test_lessons_remain_available_when_model_cannot_warm(self):
+        with patch('recognizer._load_model', side_effect=api.ModelSetupError('missing')):
+            with self.assertLogs(level='ERROR'), TestClient(api.app) as client:
+                self.assertEqual(client.get('/lessons').status_code, 200)
+
     def test_labels_and_sample(self):
         response = self.client.get('/lessons')
         self.assertEqual(response.status_code, 200)

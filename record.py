@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+import atexit
 import argparse
 import math
+import os
 from pathlib import Path
+from threading import Lock
 import time
 
 import cv2
@@ -71,6 +74,49 @@ def create_landmarkers(stack: ExitStack) -> tuple[object, object, object]:
         stack.enter_context(vision.FaceLandmarker.create_from_options(face_options)),
         stack.enter_context(vision.PoseLandmarker.create_from_options(pose_options)),
     )
+
+
+_evaluation_landmarker_lock = Lock()
+_evaluation_landmarker_stack: ExitStack | None = None
+_evaluation_landmarker_handles: tuple[object, object, object] | None = None
+
+
+def evaluation_landmarkers(stack: ExitStack) -> tuple[object, object, object]:
+    """Optionally reuse IMAGE-mode detectors; serialize their entire video use."""
+
+    if os.environ.get("HANDSIGN_REUSE_LANDMARKERS") != "1":
+        return create_landmarkers(stack)
+    _evaluation_landmarker_lock.acquire()
+    try:
+        global _evaluation_landmarker_stack, _evaluation_landmarker_handles
+        if _evaluation_landmarker_handles is None:
+            owned = ExitStack()
+            try:
+                handles = create_landmarkers(owned)
+            except BaseException:
+                owned.close()
+                raise
+            _evaluation_landmarker_stack = owned
+            _evaluation_landmarker_handles = handles
+        stack.callback(_evaluation_landmarker_lock.release)
+        return _evaluation_landmarker_handles
+    except BaseException:
+        _evaluation_landmarker_lock.release()
+        raise
+
+
+def close_evaluation_landmarkers() -> None:
+    """Release persistent task objects after in-flight evaluations complete."""
+
+    global _evaluation_landmarker_stack, _evaluation_landmarker_handles
+    with _evaluation_landmarker_lock:
+        if _evaluation_landmarker_stack is not None:
+            _evaluation_landmarker_stack.close()
+        _evaluation_landmarker_stack = None
+        _evaluation_landmarker_handles = None
+
+
+atexit.register(close_evaluation_landmarkers)
 
 
 def extract_hand_landmarks(result: object) -> tuple[np.ndarray, np.ndarray]:
@@ -188,13 +234,15 @@ def draw_capture_guide(
     return preview
 
 
-def record_sequence() -> tuple[np.ndarray, np.ndarray, int, int] | None:
+def record_sequence(target_label: str | None = None) -> tuple[np.ndarray, np.ndarray, int, int] | None:
     """Check framing, capture an uninterrupted sign, then trim and normalize."""
 
     raw_frames: list[np.ndarray] = []
     validity_frames: list[np.ndarray] = []
     gate = CaptureGate()
-    print("Adjust the camera until your face and both shoulders are visible (green frame).")
+    from sign_eval.face_metadata import face_requirement
+    require_face = face_requirement(target_label) == "required" if target_label else False
+    print("Adjust the camera until both shoulders are visible (green frame)." if not require_face else "Adjust the camera until your face and both shoulders are visible (green frame).")
     print("Press S when green for a 3-second countdown. Q finishes and evaluates.")
     with ExitStack() as stack:
         capture = cv2.VideoCapture(0)
@@ -226,6 +274,7 @@ def record_sequence() -> tuple[np.ndarray, np.ndarray, int, int] | None:
             framing = assess_framing(
                 pose_result.pose_landmarks[0] if pose_result.pose_landmarks else [],
                 face_detected=face_validity,
+                require_face=require_face,
             )
             now = time.perf_counter()
             gate.update(framing.ready, now)
@@ -329,7 +378,7 @@ def main() -> None:
 
     while True:
         try:
-            recording = record_sequence()
+            recording = record_sequence(target_label)
         except Exception as error:
             show_notice("Không thể quay video", str(error), error=True)
             return

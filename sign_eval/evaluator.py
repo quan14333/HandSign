@@ -5,10 +5,15 @@ from __future__ import annotations
 import json
 import io
 import hashlib
+import importlib.metadata
+import os
+import marshal
 import unicodedata
 import zipfile
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import numpy as np
@@ -26,11 +31,56 @@ from .landmarks import (
     validate_landmarks,
 )
 from .paths import CALIBRATION_PATH, PROJECT_ROOT, REFERENCE_ARCHIVE, resolve_project_path
+from .face_metadata import face_requirement
+from . import landmarks as landmark_ops
 
 
 DEFAULT_CALIBRATION_PATH = CALIBRATION_PATH
 DEFAULT_VALIDATION_PATH = PROJECT_ROOT / "artifacts/user_validation_calibration.json"
 REGION_PASS_SCORE = 80.0
+_distribution_lock = Lock()
+_distribution_cache: OrderedDict[tuple[Any, ...], np.ndarray] = OrderedDict()
+_DISTRIBUTION_CACHE_LIMIT = 64
+_distribution_hits = 0
+_distribution_misses = 0
+
+
+def _dtw_protocol_fingerprint() -> bytes:
+    """Invalidate process cache when preprocessing or DTW semantics change."""
+
+    digest = hashlib.sha256()
+    digest.update(b"handsign-reference-dtw-v2")
+    digest.update(importlib.metadata.version("fastdtw").encode("ascii"))
+    digest.update(np.__version__.encode("ascii"))
+    for function in (landmark_ops.validate_landmarks,
+                     landmark_ops.zscore_normalize_sequence,
+                     landmark_ops.load_landmark_sequence,
+                     landmark_ops.region_indices,
+                     landmark_ops.flatten,
+                     landmark_ops.frame_distance,
+                     landmark_ops.calculate_dtw):
+        digest.update(marshal.dumps(function.__code__))
+        digest.update(repr(function.__defaults__).encode("utf-8"))
+    digest.update(repr(landmark_ops.LANDMARK_SHAPE).encode("ascii"))
+    for region, indices in landmark_ops.REGIONS.items():
+        digest.update(region.encode("utf-8"))
+        digest.update(np.asarray(indices).tobytes())
+    # fastdtw is normally a compiled function. Version guards deployments;
+    # identity also guards replacement within this process during a hot reload.
+    digest.update(str(id(landmark_ops.fastdtw)).encode("ascii"))
+    # Profilers wrap this evaluator binding on every request. Fingerprint code
+    # only for a real implementation; a new MagicMock must not bust the cache.
+    if hasattr(calculate_dtw, "__code__"):
+        digest.update(marshal.dumps(calculate_dtw.__code__))
+    return digest.digest()
+
+
+def reference_cache_stats() -> dict[str, int]:
+    """Process-local cache counters for profiling and acceptance only."""
+
+    with _distribution_lock:
+        return {"hits": _distribution_hits, "misses": _distribution_misses,
+                "entries": len(_distribution_cache)}
 REGION_NAMES = {"left_hand": "Tay trái", "right_hand": "Tay phải", "face": "Khuôn mặt"}
 
 
@@ -223,10 +273,38 @@ class SignEvaluator:
             return np.asarray(
                 self.calibration["labels"][label]["loo_top_k_distances"], dtype=float
             )
-        cache_key = (label, required_regions)
+        cache_key = (label, required_regions, top_k)
+        fingerprint = None
+        protocol = None
+        if os.environ.get("HANDSIGN_CACHE_REFERENCE_DTW") == "1":
+            fingerprint = tuple(
+                (name, sequence.landmarks.shape, sequence.landmarks.dtype.str,
+                 hashlib.sha256(sequence.landmarks.tobytes()).digest())
+                for name, sequence in references
+            )
+            protocol = _dtw_protocol_fingerprint()
+            # An evaluator can also be reused after references or config change.
+            cache_key = (label, required_regions, top_k, protocol,
+                         self._calibration_digest, fingerprint)
         cached = self._active_distribution_cache.get(cache_key)
         if cached is not None:
             return cached
+
+        # Include every reference's content; directory and archive sources then
+        # share safely, and a changed template cannot reuse a stale result.
+        shared_key = None
+        if fingerprint is not None:
+            shared_key = (protocol, self._calibration_digest, label, required_regions,
+                          top_k, fingerprint)
+            with _distribution_lock:
+                global _distribution_hits, _distribution_misses
+                shared = _distribution_cache.get(shared_key)
+                if shared is not None:
+                    _distribution_hits += 1
+                    _distribution_cache.move_to_end(shared_key)
+                    self._active_distribution_cache[cache_key] = shared.copy()
+                    return self._active_distribution_cache[cache_key]
+                _distribution_misses += 1
 
         neighbors: list[list[float]] = [[] for _ in references]
         for index_a, (_, reference_a) in enumerate(references):
@@ -248,6 +326,14 @@ class SignEvaluator:
             dtype=float,
         )
         self._active_distribution_cache[cache_key] = distribution
+        if shared_key is not None:
+            with _distribution_lock:
+                frozen = distribution.copy()
+                frozen.setflags(write=False)
+                _distribution_cache[shared_key] = frozen
+                _distribution_cache.move_to_end(shared_key)
+                if len(_distribution_cache) > _DISTRIBUTION_CACHE_LIMIT:
+                    _distribution_cache.popitem(last=False)
         return distribution
 
     @staticmethod
@@ -459,6 +545,7 @@ class SignEvaluator:
         details = self.calibration["labels"][label]
         references = self._load_references(label)
         required_regions, hand_presence = self._required_regions(label, references)
+        face_state = face_requirement(label)
         tracking = tracking_report(user_sequence, required_regions)
         recognition_result = self._recognition_status(label, recognition)
         base_payload: dict[str, Any] = {
@@ -466,7 +553,29 @@ class SignEvaluator:
             "sequence_path": str(sequence_path),
             "tracking": tracking,
             "recognition": recognition_result,
+            "face_requirement": face_state,
+            "evaluation_limitations": (["Chưa xác nhận ký hiệu này có cần nét mặt hay không; calibration hiện tại vẫn có vùng mặt."]
+                                       if face_state == "unconfirmed" and "face" in required_regions else []),
         }
+        # A required hand with fewer than two detections has no measured trajectory.
+        # Do not turn its zero-filled coordinates into a precise DTW score.
+        if isinstance(user_sequence.validity, np.ndarray):
+            hand_columns = {"left_hand": 0, "right_hand": 1}
+            missing_hands = [
+                region for region in required_regions if region in hand_columns
+                and np.count_nonzero(user_sequence.validity[:, hand_columns[region]]) < 2
+            ]
+            if missing_hands:
+                base_payload.update({
+                    "status": "not_scored",
+                    "evaluation_state": "RECORD_AGAIN",
+                    "form": {"status": "not_scored", "score": None,
+                             "decision_source": "missing_required_hand_tracking"},
+                    "feedback": [{"region": "tracking", "severity": "blocking",
+                                  "message": "Camera chưa ghi nhận đủ chuyển động bàn tay cần thiết. "
+                                             "Hãy điều chỉnh góc quay để thấy rõ bàn tay và quay lại."}],
+                })
+                return EvaluationResult(base_payload)
         if recognition_result["status"] == "mismatch":
             base_payload.update(
                 {
@@ -490,6 +599,7 @@ class SignEvaluator:
             not_run = recognition_result["status"] == "not_run"
             base_payload.update({
                 "status": "needs_label_confirmation",
+                **({"evaluation_state": "NEEDS_REVIEW"} if not not_run else {}),
                 "form": {
                     "status": "not_scored",
                     "score": None,
@@ -521,6 +631,29 @@ class SignEvaluator:
                     ],
                 }
             )
+            return EvaluationResult(base_payload)
+        if face_state == "not_required" and "face" in required_regions:
+            base_payload.update({
+                "status": "not_scored", "evaluation_state": "NEEDS_REVIEW",
+                "form": {"status": "not_scored", "score": None,
+                         "decision_source": "hand_only_calibration_missing"},
+                "feedback": [{"region": "tracking", "severity": "blocking",
+                              "message": "Ký hiệu này không yêu cầu nét mặt, nhưng chưa có calibration chấm tay độc lập. Cần giảng viên xem xét."}],
+            })
+            return EvaluationResult(base_payload)
+        if "face" in required_regions and isinstance(user_sequence.validity, np.ndarray) and not user_sequence.validity[:, 2].any():
+            # Existing regional calibration includes face in the DTW alignment.
+            # Without expert metadata, a hand-only numeric score would not be calibrated.
+            base_payload.update({
+                "status": "not_scored",
+                "evaluation_state": "RECORD_AGAIN" if face_state == "required" else "NEEDS_REVIEW",
+                "form": {"status": "not_scored", "score": None,
+                         "decision_source": "missing_face_metadata_or_tracking"},
+                "feedback": [{"region": "tracking", "severity": "blocking",
+                              "message": ("Ký hiệu này cần ghi nhận nét mặt. Hãy quay lại sao cho thấy rõ khuôn mặt."
+                                          if face_state == "required" else
+                                          "AI chưa có điểm tay độc lập với nét mặt cho ký hiệu này; không trừ điểm vì thiếu mặt. Cần giảng viên xem xét.")}],
+            })
             return EvaluationResult(base_payload)
         matches: list[dict[str, Any]] = []
         for filename, reference in references:
@@ -613,6 +746,7 @@ class SignEvaluator:
         base_payload.update(
             {
                 "status": status,
+                "evaluation_state": "SUCCESS" if score is not None else "NEEDS_REVIEW",
                 "form": form,
                 "feedback": feedback,
                 "feedback_calibration": threshold_info,

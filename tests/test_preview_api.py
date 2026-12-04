@@ -9,6 +9,14 @@ class PreviewApiTests(unittest.TestCase):
         response = TestClient(api.app).post("/framing", files={"image": ("empty.jpg", b"", "image/jpeg")})
         self.assertEqual(response.status_code, 422)
 
+    def test_label_is_passed_to_framing_detector(self):
+        label = api.lesson_labels()[0]
+        with patch("sign_eval.preview.inspect_preview", return_value={"ready": True}) as detect:
+            response = TestClient(api.app).post("/framing", data={"label": label},
+                files={"image": ("frame.jpg", b"frame", "image/jpeg")})
+        self.assertEqual(response.status_code, 200)
+        detect.assert_called_once_with(b"frame", label)
+
     def test_ready_and_adjustment_pass_through_without_storing_frames(self):
         client = TestClient(api.app)
         for ready in (False, True):

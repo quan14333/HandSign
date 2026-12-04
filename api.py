@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
+from time import perf_counter
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,9 +20,18 @@ from recognizer import ModelSetupError
 
 @asynccontextmanager
 async def lifespan(app):
+    # Warm the shared recognizer once so the first learner request does not pay
+    # for checkpoint loading. Keep lessons/framing available if setup is missing.
+    from recognizer import _load_model
+    try:
+        await run_in_threadpool(_load_model)
+    except Exception:
+        logging.exception("Recognition model is unavailable at startup")
     yield
     from sign_eval.preview import close_preview
+    from record import close_evaluation_landmarkers
     await run_in_threadpool(close_preview)
+    await run_in_threadpool(close_evaluation_landmarkers)
 
 
 app = FastAPI(title="HandSign practice", lifespan=lifespan)
@@ -34,13 +44,15 @@ MAX_BYTES = 25 * 1024 * 1024
 
 
 @app.post("/framing")
-async def framing(image: UploadFile = File(...)):
+async def framing(image: UploadFile = File(...), label: str | None = Form(None)):
     from sign_eval.preview import inspect_preview
     try:
         content = await image.read(512 * 1024 + 1)
         if len(content) > 512 * 1024:
             raise HTTPException(413, "Ảnh camera quá lớn.")
-        return await run_in_threadpool(inspect_preview, content)
+        if label is not None and label not in lesson_labels():
+            raise HTTPException(422, "Dấu hiệu không có trong bộ mẫu HandSign.")
+        return await run_in_threadpool(inspect_preview, content, label) if label else await run_in_threadpool(inspect_preview, content)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
     except HTTPException:
@@ -112,11 +124,11 @@ def browser_sample(source: Path) -> Path:
     return output
 
 
-def evaluate_video(label: str, video_path: Path, directory: Path):
+def evaluate_video(label: str, video_path: Path, directory: Path, *, timings: dict | None = None):
     import cv2
     import mediapipe as mp
     import numpy as np
-    from record import create_landmarkers, extract_hand_landmarks, extract_face_landmarks, trim_video
+    from record import evaluation_landmarkers, extract_hand_landmarks, extract_face_landmarks, trim_video
     from sign_eval.landmarks import trim_to_active_hands, zscore_normalize_sequence
     from evaluate import evaluate_recording
 
@@ -124,6 +136,8 @@ def evaluate_video(label: str, video_path: Path, directory: Path):
     capture = cv2.VideoCapture(str(video_path))
     writer = None
     mirrored_video = directory / "mirrored.mp4"
+    stages = {"video_decode_s": 0.0, "frame_preprocess_s": 0.0,
+              "mediapipe_s": 0.0, "video_write_s": 0.0}
     try:
         if not capture.isOpened():
             raise ValueError("Không đọc được video. Hãy quay lại bằng Chrome hoặc Edge.")
@@ -131,43 +145,64 @@ def evaluate_video(label: str, video_path: Path, directory: Path):
         if not np.isfinite(fps) or fps <= 0:
             fps = 25
         with ExitStack() as stack:
-            hand, face, _pose = create_landmarkers(stack)
+            started = perf_counter()
+            hand, face, _pose = evaluation_landmarkers(stack)
+            stages["landmarker_acquire_s"] = perf_counter() - started
             while True:
+                started = perf_counter()
                 ok, frame = capture.read()
+                stages["video_decode_s"] += perf_counter() - started
                 if not ok:
                     break
                 if len(frames) >= min(1200, int(fps * 17)):
                     raise ValueError("Video quá dài. Mỗi lượt quay tối đa 15 giây.")
                 # Desktop capture mirrors before both extraction and recognition.
                 # MediaRecorder saves raw camera pixels, unlike the CSS preview.
+                started = perf_counter()
                 frame = cv2.flip(frame, 1)
+                image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                stages["frame_preprocess_s"] += perf_counter() - started
                 if writer is None:
                     writer = cv2.VideoWriter(str(mirrored_video), cv2.VideoWriter_fourcc(*"mp4v"), fps, (frame.shape[1], frame.shape[0]))
                     if not writer.isOpened():
                         raise RuntimeError("Cannot write normalized recording")
+                started = perf_counter()
                 writer.write(frame)
-                image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                stages["video_write_s"] += perf_counter() - started
+                started = perf_counter()
                 hands, valid = extract_hand_landmarks(hand.detect(image))
                 facial, face_valid = extract_face_landmarks(face.detect(image))
+                stages["mediapipe_s"] += perf_counter() - started
                 frames.append(np.concatenate([hands.reshape(-1, 2), facial], axis=0))
                 masks.append([valid[0], valid[1], face_valid])
     finally:
         capture.release()
         if writer is not None:
             writer.release()
+        if timings is not None:
+            timings.update({key: round(value, 4) for key, value in stages.items()})
     if len(frames) < 2:
         raise ValueError("Video quá ngắn hoặc không đọc được. Hãy thực hiện trọn vẹn động tác.")
     validity = np.asarray(masks, dtype=bool)
     active = np.flatnonzero(validity[:, :2].any(axis=1))
     if len(active) < 2:
-        return {"status": "not_scored", "form": {"score": None, "region_scores": {}},
-                "feedback": [{"message": "Chưa ghi nhận rõ bàn tay. Hãy giữ tay trong khung hình và thực hiện trọn vẹn động tác."}]}
+        return {"status": "not_scored", "evaluation_state": "RECORD_AGAIN",
+                "form": {"score": None, "region_scores": {}},
+                "feedback": [{"message": "Camera chưa ghi nhận đủ chuyển động bàn tay. "
+                                         "Hãy điều chỉnh góc quay để thấy rõ bàn tay và quay lại."}]}
     trimmed, trimmed_validity = trim_to_active_hands(np.asarray(frames, dtype=np.float32), validity)
     sequence = directory / "record.npz"
     np.savez_compressed(sequence, landmarks=zscore_normalize_sequence(trimmed), validity=trimmed_validity)
     trimmed_video = directory / "trimmed.mp4"
+    started = perf_counter()
     trim_video(mirrored_video, trimmed_video, int(active[0]), int(active[-1]))
-    return evaluate_recording(label, sequence, trimmed_video, directory / "evaluation.json")
+    if timings is not None:
+        timings["trim_video_s"] = round(perf_counter() - started, 4)
+    started = perf_counter()
+    result = evaluate_recording(label, sequence, trimmed_video, directory / "evaluation.json")
+    if timings is not None:
+        timings["recognition_and_form_s"] = round(perf_counter() - started, 4)
+    return result
 
 
 @app.post("/evaluate")

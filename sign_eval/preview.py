@@ -4,6 +4,7 @@ from threading import Lock
 import time
 
 from .framing import assess_framing
+from .face_metadata import face_requirement
 
 _lock = Lock()
 _stack = None
@@ -11,7 +12,7 @@ _detectors = None
 _timestamp = 0
 
 
-def inspect_preview(content: bytes) -> dict:
+def inspect_preview(content: bytes, label: str | None = None) -> dict:
     import cv2
     import mediapipe as mp
     import numpy as np
@@ -37,7 +38,10 @@ def inspect_preview(content: bytes) -> dict:
                          data=cv2.cvtColor(cv2.flip(frame, 1), cv2.COLOR_BGR2RGB))
         _timestamp = max(_timestamp + 1, int(time.monotonic() * 1000))
         poses = pose.detect_for_video(image, _timestamp).pose_landmarks
-        result = assess_framing(poses[0] if poses else [], bool(face.detect(image).face_landmarks))
+        require_face = face_requirement(label) == "required" if label else False
+        result = assess_framing(poses[0] if poses else [], bool(face.detect(image).face_landmarks), require_face=require_face)
+    if result.ready and not require_face:
+        return {"ready": True, "status": "ready", "message": "Vị trí phù hợp - giữ hai vai trong khung hình."}
     messages = {
         "ready": "Vị trí phù hợp · Giữ rõ mặt và hai vai trong khung hình.",
         "no_face": "Hướng mặt về camera và kiểm tra ánh sáng.",
